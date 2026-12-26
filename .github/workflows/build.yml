@@ -1,0 +1,78 @@
+# Builds and tests the plugin on each system, and keeps the zipped plugins as workflow artifacts.
+# Pushing a version tag such as v1.2.3 also attaches them to a GitHub release.
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            args: -DCMAKE_BUILD_TYPE=Release
+          - name: macos-universal
+            os: macos-15
+            args: -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+          - name: windows-x86_64
+            os: windows-2022
+            args: -A x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the X11 and OpenGL headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl-dev libx11-dev libxcursor-dev libxext-dev libxrandr-dev
+
+      - name: Build
+        run: |
+          cmake -S . -B build ${{ matrix.args }}
+          cmake --build build --config Release --parallel
+
+      # Without a developer certificate the bundle is signed "ad hoc", which Apple silicon requires
+      - name: Sign
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --deep --sign - build/bin/*.vst3
+          lipo -info build/bin/*.vst3/Contents/MacOS/*
+
+      - name: Test
+        run: ctest --test-dir build --build-config Release --output-on-failure --parallel 4
+
+      - name: Package
+        run: cmake -DBUILD=build -DNAME=${{ matrix.name }} -P cmake/Package.cmake
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.repository.name }}-${{ matrix.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/*.zip --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
